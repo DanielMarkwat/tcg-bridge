@@ -16,7 +16,7 @@ db.exec(`
   )
 `);
 
-// Health check route so opening the Render URL shows a clean message
+// Health check route
 app.get('/', (req, res) => {
   res.status(200).send('TCG-Shopify Bridge is awake and running!');
 });
@@ -32,7 +32,10 @@ async function getShopifyAccessToken() {
 
   const res = await fetch(`https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/oauth/access_token`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': 'Mozilla/5.0 (compatible; TCGShopifyBridge/1.0)',
+    },
     body: new URLSearchParams({
       grant_type: 'client_credentials',
       client_id: process.env.SHOPIFY_CLIENT_ID,
@@ -57,6 +60,7 @@ async function shopifyGraphQL(query, variables = {}) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0 (compatible; TCGShopifyBridge/1.0)',
       'X-Shopify-Access-Token': token,
     },
     body: JSON.stringify({ query, variables }),
@@ -96,17 +100,19 @@ app.post('/webhooks/orders-create', express.raw({ type: 'application/json' }), a
       payload[0].carrier = Number(process.env.TCG_CARRIER_CODE);
     }
 
-    const trackRes = await fetch('https://17track.net', {
+    const trackRes = await fetch('https://api.17track.net/track/v2.4/register', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (compatible; TCGShopifyBridge/1.0)',
         '17token': process.env.SEVENTEENTRACK_API_KEY,
       },
       body: JSON.stringify(payload),
     });
 
-    const trackData = await trackRes.json();
-    console.log('17TRACK register response:', JSON.stringify(trackData));
+    const rawText = await trackRes.text();
+    console.log('17TRACK status:', trackRes.status, 'response:', rawText);
 
     res.status(200).send('Registered');
   } catch (err) {
