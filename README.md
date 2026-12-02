@@ -3,14 +3,14 @@
 An event-driven Node.js webhook middleware that automates order fulfillment and delivery tracking updates between **Shopify** and **The Courier Guy (South Africa)** using the **17TRACK Tracking API**.
 
 ## The Problem
-When fulfilling e-commerce orders through a third-party logistics (3PL) warehouse that operates on a shared, universal courier account, merchants often lack direct API or webhook access to the courier portal. Manually checking waybills and updating Shopify orders from *Unfulfilled* to *Fulfilled* and *Delivered* creates operational overhead and delays customer notifications.
+When fulfilling e-commerce orders through a 3PL warehouse that operates on a shared, universal courier account, merchants often lack direct API or webhook access to the courier portal. Manually checking waybills and updating Shopify orders from *Unfulfilled* to *Fulfilled* and *Delivered* creates operational overhead and delays customer notifications.
 
 ## How It Works
 This service leverages deterministic waybill referencing (`SH{OrderNumber}` → `TCGSH{OrderNumber}`) to bridge Shopify and The Courier Guy without requiring direct courier portal credentials:
 
 1. **Order Creation (`POST /webhooks/orders-create`):** 
    - Listens for new Shopify orders via HMAC-SHA256 verified webhooks.
-   - Maps the Shopify order reference (e.g., `SH12209`) to its predicted warehouse waybill reference (`TCGSH12209`) and persists the order state in SQLite.
+   - Maps the Shopify order reference (e.g., `SH9999`) to its predicted warehouse waybill reference (`TCGSH9999`) and persists the order state in SQLite.
    - Registers the tracking reference with the **17TRACK v2.4 API** under The Courier Guy's carrier code (`100184`).
 
 2. **Fulfillment & Delivery Sync (`POST /webhooks/17track`):**
