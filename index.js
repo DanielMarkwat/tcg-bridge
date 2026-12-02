@@ -16,13 +16,43 @@ db.exec(`
   )
 `);
 
+// Cache Shopify token in memory (auto-refreshes every 23 hours)
+let cachedToken = null;
+let tokenExpiresAt = 0;
+
+async function getShopifyAccessToken() {
+  if (cachedToken && Date.now() < tokenExpiresAt) {
+    return cachedToken;
+  }
+
+  const res = await fetch(`https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/oauth/access_token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: process.env.SHOPIFY_CLIENT_ID,
+      client_secret: process.env.SHOPIFY_CLIENT_SECRET,
+    }),
+  });
+
+  const data = await res.json();
+  if (!data.access_token) {
+    throw new Error(`Failed to get Shopify token: ${JSON.stringify(data)}`);
+  }
+
+  cachedToken = data.access_token;
+  tokenExpiresAt = Date.now() + 23 * 60 * 60 * 1000;
+  return cachedToken;
+}
+
 // Helper: Shopify GraphQL API
 async function shopifyGraphQL(query, variables = {}) {
-  const res = await fetch(`https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/api/2026-01/graphql.json`, {
+  const token = await getShopifyAccessToken();
+  const res = await fetch(`https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/api/2026-10/graphql.json`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Shopify-Access-Token': process.env.SHOPIFY_ACCESS_TOKEN,
+      'X-Shopify-Access-Token': token,
     },
     body: JSON.stringify({ query, variables }),
   });
@@ -32,8 +62,9 @@ async function shopifyGraphQL(query, variables = {}) {
 // 1. Shopify Webhook: Register TCGSH tracking number with 17TRACK on order creation
 app.post('/webhooks/orders-create', express.raw({ type: 'application/json' }), async (req, res) => {
   const hmac = req.get('X-Shopify-Hmac-Sha256');
+  const secret = process.env.SHOPIFY_WEBHOOK_SECRET || process.env.SHOPIFY_CLIENT_SECRET;
   const digest = crypto
-    .createHmac('sha256', process.env.SHOPIFY_WEBHOOK_SECRET)
+    .createHmac('sha256', secret)
     .update(req.body)
     .digest('base64');
 
