@@ -16,6 +16,11 @@ db.exec(`
   )
 `);
 
+// Health check route so opening the Render URL shows a clean message
+app.get('/', (req, res) => {
+  res.status(200).send('TCG-Shopify Bridge is awake and running!');
+});
+
 // Cache Shopify token in memory (auto-refreshes every 23 hours)
 let cachedToken = null;
 let tokenExpiresAt = 0;
@@ -61,116 +66,139 @@ async function shopifyGraphQL(query, variables = {}) {
 
 // 1. Shopify Webhook: Register TCGSH tracking number with 17TRACK on order creation
 app.post('/webhooks/orders-create', express.raw({ type: 'application/json' }), async (req, res) => {
-  const hmac = req.get('X-Shopify-Hmac-Sha256');
-  const secret = process.env.SHOPIFY_WEBHOOK_SECRET || process.env.SHOPIFY_CLIENT_SECRET;
-  const digest = crypto
-    .createHmac('sha256', secret)
-    .update(req.body)
-    .digest('base64');
+  try {
+    const hmac = req.get('X-Shopify-Hmac-Sha256');
+    const secret = process.env.SHOPIFY_WEBHOOK_SECRET || process.env.SHOPIFY_CLIENT_SECRET;
+    const digest = crypto
+      .createHmac('sha256', secret)
+      .update(req.body)
+      .digest('base64');
 
-  if (hmac !== digest) return res.status(401).send('Invalid signature');
+    if (hmac !== digest) {
+      console.error('Webhook signature mismatch');
+      return res.status(401).send('Invalid signature');
+    }
 
-  const order = JSON.parse(req.body.toString('utf8'));
-  const orderName = order.name.replace('#', ''); // e.g., "SH12164"
-  const tcgRef = `TCG${orderName}`;              // e.g., "TCGSH12164"
+    const order = JSON.parse(req.body.toString('utf8'));
+    const orderName = String(order.name || order.order_number || 'TEST').replace('#', '');
+    const tcgRef = `TCG${orderName}`;
+    const orderGid = order.admin_graphql_api_id || `gid://shopify/Order/${order.id || '0'}`;
 
-  db.prepare(`
-    INSERT OR IGNORE INTO tracked_orders (tcg_ref, shopify_order_id, order_name)
-    VALUES (?, ?, ?)
-  `).run(tcgRef, order.admin_graphql_api_id, orderName);
+    console.log(`Received order ${orderName} -> registering ${tcgRef}`);
 
-  // Register tracking number with 17TRACK v2.2 API
-  const payload = [{ number: tcgRef }];
-  if (process.env.TCG_CARRIER_CODE) {
-    payload[0].carrier = Number(process.env.TCG_CARRIER_CODE);
+    db.prepare(`
+      INSERT OR IGNORE INTO tracked_orders (tcg_ref, shopify_order_id, order_name)
+      VALUES (?, ?, ?)
+    `).run(tcgRef, orderGid, orderName);
+
+    const payload = [{ number: tcgRef }];
+    if (process.env.TCG_CARRIER_CODE) {
+      payload[0].carrier = Number(process.env.TCG_CARRIER_CODE);
+    }
+
+    const trackRes = await fetch('https://17track.net', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        '17token': process.env.SEVENTEENTRACK_API_KEY,
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const trackData = await trackRes.json();
+    console.log('17TRACK register response:', JSON.stringify(trackData));
+
+    res.status(200).send('Registered');
+  } catch (err) {
+    console.error('Error in /webhooks/orders-create:', err);
+    res.status(500).send('Server error');
   }
-
-  await fetch('https://17track.net', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      '17token': process.env.SEVENTEENTRACK_API_KEY,
-    },
-    body: JSON.stringify(payload),
-  });
-
-  res.status(200).send('Registered');
 });
 
 // 2. 17TRACK Webhook: Receive status updates & sync to Shopify
 app.post('/webhooks/17track', express.json(), async (req, res) => {
-  const { event, data } = req.body;
-  if (event !== 'TRACKING_UPDATED' || !data?.number) {
-    return res.status(200).send('Ignored');
-  }
+  try {
+    console.log('17TRACK webhook received:', JSON.stringify(req.body));
+    const { event, data } = req.body;
+    if (event !== 'TRACKING_UPDATED' || !data?.number) {
+      return res.status(200).send('Ignored');
+    }
 
-  const tcgRef = data.number;
-  const mainStatus = data.track_info?.latest_status?.status;
-  const row = db.prepare(`SELECT * FROM tracked_orders WHERE tcg_ref = ?`).get(tcgRef);
+    const tcgRef = data.number;
+    const mainStatus = data.track_info?.latest_status?.status;
+    const row = db.prepare(`SELECT * FROM tracked_orders WHERE tcg_ref = ?`).get(tcgRef);
 
-  if (!row || !mainStatus || mainStatus === 'NotFound') {
-    return res.status(200).send('No action needed');
-  }
+    if (!row || !mainStatus || mainStatus === 'NotFound') {
+      return res.status(200).send('No action needed');
+    }
 
-  // Step A: Waybill is active in TCG -> Mark Fulfilled in Shopify
-  if (row.status === 'REGISTERED' && ['InfoReceived', 'InTransit', 'OutForDelivery', 'Delivered'].includes(mainStatus)) {
-    const foData = await shopifyGraphQL(
-      `query($id: ID!) { order(id: $id) { fulfillmentOrders(first: 5) { nodes { id status } } } }`,
-      { id: row.shopify_order_id }
-    );
-    const openFo = foData?.data?.order?.fulfillmentOrders?.nodes?.find(fo => fo.status === 'OPEN');
+    // Step A: Waybill is active in TCG -> Mark Fulfilled in Shopify
+    if (row.status === 'REGISTERED' && ['InfoReceived', 'InTransit', 'OutForDelivery', 'Delivered'].includes(mainStatus)) {
+      const foData = await shopifyGraphQL(
+        `query($id: ID!) { order(id: $id) { fulfillmentOrders(first: 5) { nodes { id status } } } }`,
+        { id: row.shopify_order_id }
+      );
+      const openFo = foData?.data?.order?.fulfillmentOrders?.nodes?.find(fo => fo.status === 'OPEN');
 
-    if (openFo) {
-      const fulfillRes = await shopifyGraphQL(
-        `mutation($fulfillment: FulfillmentV2Input!) {
-          fulfillmentCreateV2(fulfillment: $fulfillment) {
-            fulfillment { id }
+      if (openFo) {
+        const fulfillRes = await shopifyGraphQL(
+          `mutation($fulfillment: FulfillmentV2Input!) {
+            fulfillmentCreateV2(fulfillment: $fulfillment) {
+              fulfillment { id }
+              userErrors { field message }
+            }
+          }`,
+          {
+            fulfillment: {
+              lineItemsByFulfillmentOrder: [{ fulfillmentOrderId: openFo.id }],
+              notifyCustomer: true,
+              trackingInfo: {
+                company: 'The Courier Guy',
+                number: tcgRef,
+                url: `https://thecourierguy.co.za{tcgRef}`,
+              },
+            },
+          }
+        );
+
+        console.log('Shopify fulfill response:', JSON.stringify(fulfillRes));
+        const fulfillmentId = fulfillRes?.data?.fulfillmentCreateV2?.fulfillment?.id;
+        if (fulfillmentId) {
+          db.prepare(`UPDATE tracked_orders SET status = 'FULFILLED', fulfillment_id = ? WHERE tcg_ref = ?`)
+            .run(fulfillmentId, tcgRef);
+          row.fulfillment_id = fulfillmentId;
+          row.status = 'FULFILLED';
+        }
+      }
+    }
+
+    // Step B: Delivered -> Mark Delivered in Shopify
+    if (mainStatus === 'Delivered' && row.status === 'FULFILLED' && row.fulfillment_id) {
+      const delivRes = await shopifyGraphQL(
+        `mutation($fulfillmentEvent: FulfillmentEventInput!) {
+          fulfillmentEventCreate(fulfillmentEvent: $fulfillmentEvent) {
+            fulfillmentEvent { id }
+            userErrors { field message }
           }
         }`,
         {
-          fulfillment: {
-            lineItemsByFulfillmentOrder: [{ fulfillmentOrderId: openFo.id }],
-            notifyCustomer: true,
-            trackingInfo: {
-              company: 'The Courier Guy',
-              number: tcgRef,
-              url: `https://thecourierguy.co.za{tcgRef}`,
-            },
+          fulfillmentEvent: {
+            fulfillmentId: row.fulfillment_id,
+            status: 'DELIVERED',
+            happenedAt: new Date().toISOString(),
           },
         }
       );
 
-      const fulfillmentId = fulfillRes?.data?.fulfillmentCreateV2?.fulfillment?.id;
-      if (fulfillmentId) {
-        db.prepare(`UPDATE tracked_orders SET status = 'FULFILLED', fulfillment_id = ? WHERE tcg_ref = ?`)
-          .run(fulfillmentId, tcgRef);
-        row.fulfillment_id = fulfillmentId;
-        row.status = 'FULFILLED';
-      }
+      console.log('Shopify delivered response:', JSON.stringify(delivRes));
+      db.prepare(`UPDATE tracked_orders SET status = 'DELIVERED' WHERE tcg_ref = ?`).run(tcgRef);
     }
+
+    res.status(200).send('OK');
+  } catch (err) {
+    console.error('Error in /webhooks/17track:', err);
+    res.status(500).send('Server error');
   }
-
-  // Step B: Delivered -> Mark Delivered in Shopify
-  if (mainStatus === 'Delivered' && row.status === 'FULFILLED' && row.fulfillment_id) {
-    await shopifyGraphQL(
-      `mutation($fulfillmentEvent: FulfillmentEventInput!) {
-        fulfillmentEventCreate(fulfillmentEvent: $fulfillmentEvent) {
-          fulfillmentEvent { id }
-        }
-      }`,
-      {
-        fulfillmentEvent: {
-          fulfillmentId: row.fulfillment_id,
-          status: 'DELIVERED',
-          happenedAt: new Date().toISOString(),
-        },
-      }
-    );
-
-    db.prepare(`UPDATE tracked_orders SET status = 'DELIVERED' WHERE tcg_ref = ?`).run(tcgRef);
-  }
-
-  res.status(200).send('OK');
 });
 
 const PORT = process.env.PORT || 3000;
