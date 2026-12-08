@@ -1,20 +1,8 @@
 require('dotenv').config();
 const crypto = require('crypto');
 const express = require('express');
-const Database = require('better-sqlite3');
 
 const app = express();
-const db = new Database('orders.db');
-
-db.exec(`
-  CREATE TABLE IF NOT EXISTS tracked_orders (
-    tcg_ref TEXT PRIMARY KEY,
-    shopify_order_id TEXT NOT NULL,
-    order_name TEXT NOT NULL,
-    status TEXT DEFAULT 'REGISTERED',
-    fulfillment_id TEXT
-  )
-`);
 
 // Health check route
 app.get('/', (req, res) => {
@@ -86,14 +74,8 @@ app.post('/webhooks/orders-create', express.raw({ type: 'application/json' }), a
     const order = JSON.parse(req.body.toString('utf8'));
     const orderName = String(order.name || order.order_number || 'TEST').replace('#', '');
     const tcgRef = `TCG${orderName}`;
-    const orderGid = order.admin_graphql_api_id || `gid://shopify/Order/${order.id || '0'}`;
 
     console.log(`Received order ${orderName} -> registering ${tcgRef}`);
-
-    db.prepare(`
-      INSERT OR IGNORE INTO tracked_orders (tcg_ref, shopify_order_id, order_name)
-      VALUES (?, ?, ?)
-    `).run(tcgRef, orderGid, orderName);
 
     const payload = [{ number: tcgRef }];
     if (process.env.TCG_CARRIER_CODE) {
@@ -121,7 +103,7 @@ app.post('/webhooks/orders-create', express.raw({ type: 'application/json' }), a
   }
 });
 
-// 2. 17TRACK Webhook: Receive status updates & sync to Shopify
+// 2. 17TRACK Webhook: Receive status updates & sync directly to Shopify (Stateless)
 app.post('/webhooks/17track', express.json(), async (req, res) => {
   try {
     console.log('17TRACK webhook received:', JSON.stringify(req.body));
@@ -130,26 +112,53 @@ app.post('/webhooks/17track', express.json(), async (req, res) => {
       return res.status(200).send('Ignored');
     }
 
-    const tcgRef = data.number;
+    const tcgRef = String(data.number).trim();
     const mainStatus = data.track_info?.latest_status?.status;
-    const row = db.prepare(`SELECT * FROM tracked_orders WHERE tcg_ref = ?`).get(tcgRef);
 
-    if (!row || !mainStatus || mainStatus === 'NotFound') {
+    if (!tcgRef.startsWith('TCGSH') || !mainStatus || mainStatus === 'NotFound') {
       return res.status(200).send('No action needed');
     }
 
+    // Convert TCGSH12253 -> #SH12253
+    const shopifyOrderName = `#${tcgRef.replace(/^TCG/, '')}`;
+
+    // Look up the order directly in Shopify (no SQLite DB needed)
+    const orderQuery = await shopifyGraphQL(
+      `query($query: String!) {
+        orders(first: 1, query: $query) {
+          nodes {
+            id
+            name
+            displayFulfillmentStatus
+            fulfillmentOrders(first: 5) {
+              nodes { id status }
+            }
+            fulfillments(first: 5) {
+              id
+              status
+            }
+          }
+        }
+      }`,
+      { query: `name:${shopifyOrderName}` }
+    );
+
+    const shopifyOrder = orderQuery?.data?.orders?.nodes?.[0];
+    if (!shopifyOrder) {
+      console.log(`Shopify order not found for ${shopifyOrderName}`);
+      return res.status(200).send(`Order ${shopifyOrderName} not found`);
+    }
+
+    let fulfillmentId = shopifyOrder.fulfillments?.[0]?.id || null;
+
     // Step A: Waybill is active in TCG -> Mark Fulfilled in Shopify
-    if (row.status === 'REGISTERED' && ['InfoReceived', 'InTransit', 'OutForDelivery', 'Delivered'].includes(mainStatus)) {
-      const foData = await shopifyGraphQL(
-        `query($id: ID!) { order(id: $id) { fulfillmentOrders(first: 5) { nodes { id status } } } }`,
-        { id: row.shopify_order_id }
-      );
-      const openFo = foData?.data?.order?.fulfillmentOrders?.nodes?.find(fo => fo.status === 'OPEN');
+    if (!fulfillmentId && ['InfoReceived', 'InTransit', 'OutForDelivery', 'Delivered'].includes(mainStatus)) {
+      const openFo = shopifyOrder.fulfillmentOrders?.nodes?.find(fo => fo.status === 'OPEN');
 
       if (openFo) {
         const fulfillRes = await shopifyGraphQL(
-          `mutation($fulfillment: FulfillmentV2Input!) {
-            fulfillmentCreateV2(fulfillment: $fulfillment) {
+          `mutation($fulfillment: FulfillmentInput!) {
+            fulfillmentCreate(fulfillment: $fulfillment) {
               fulfillment { id }
               userErrors { field message }
             }
@@ -168,18 +177,12 @@ app.post('/webhooks/17track', express.json(), async (req, res) => {
         );
 
         console.log('Shopify fulfill response:', JSON.stringify(fulfillRes));
-        const fulfillmentId = fulfillRes?.data?.fulfillmentCreateV2?.fulfillment?.id;
-        if (fulfillmentId) {
-          db.prepare(`UPDATE tracked_orders SET status = 'FULFILLED', fulfillment_id = ? WHERE tcg_ref = ?`)
-            .run(fulfillmentId, tcgRef);
-          row.fulfillment_id = fulfillmentId;
-          row.status = 'FULFILLED';
-        }
+        fulfillmentId = fulfillRes?.data?.fulfillmentCreate?.fulfillment?.id || null;
       }
     }
 
     // Step B: Delivered -> Mark Delivered in Shopify
-    if (mainStatus === 'Delivered' && row.status === 'FULFILLED' && row.fulfillment_id) {
+    if (mainStatus === 'Delivered' && fulfillmentId) {
       const delivRes = await shopifyGraphQL(
         `mutation($fulfillmentEvent: FulfillmentEventInput!) {
           fulfillmentEventCreate(fulfillmentEvent: $fulfillmentEvent) {
@@ -189,7 +192,7 @@ app.post('/webhooks/17track', express.json(), async (req, res) => {
         }`,
         {
           fulfillmentEvent: {
-            fulfillmentId: row.fulfillment_id,
+            fulfillmentId,
             status: 'DELIVERED',
             happenedAt: new Date().toISOString(),
           },
@@ -197,10 +200,9 @@ app.post('/webhooks/17track', express.json(), async (req, res) => {
       );
 
       console.log('Shopify delivered response:', JSON.stringify(delivRes));
-      db.prepare(`UPDATE tracked_orders SET status = 'DELIVERED' WHERE tcg_ref = ?`).run(tcgRef);
     }
 
-    res.status(200).send('OK');
+    res.status(200).send(`Processed ${shopifyOrderName} (${mainStatus})`);
   } catch (err) {
     console.error('Error in /webhooks/17track:', err);
     res.status(500).send('Server error');
