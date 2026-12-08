@@ -170,7 +170,7 @@ app.post('/webhooks/17track', express.json(), async (req, res) => {
               trackingInfo: {
                 company: 'The Courier Guy',
                 number: tcgRef,
-                url: `https://thecourierguy.co.za{tcgRef}`,
+                url: 'https://thecourierguy.co.za' + tcgRef,
               },
             },
           }
